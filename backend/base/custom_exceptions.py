@@ -513,6 +513,28 @@ class EnqueuingDownloadFailure(KapowarrException):
         }
 
 
+class DownloadLinkChallenged(KapowarrException):
+    """The download link is behind a CloudFlare challenge that couldn't be
+    cleared. The link may well work, so it shouldn't be blocklisted."""
+
+    def __init__(self, link: str) -> None:
+        self.link = link
+        LOGGER.warning(
+            f"Download link is behind a CloudFlare challenge that couldn't be cleared: {self.link}"
+        )
+        return
+
+    @property
+    def api_response(self) -> ApiResponse:
+        return {
+            "code": 503,
+            "error": self.__class__.__name__,
+            "result": {
+                "link": self.link
+            }
+        }
+
+
 class DownloadServiceRateLimitReached(KapowarrException):
     "The rate limit of the download service is reached"
 

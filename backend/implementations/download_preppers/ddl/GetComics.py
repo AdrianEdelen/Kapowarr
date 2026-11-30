@@ -5,6 +5,7 @@ from functools import reduce
 from hashlib import sha1
 from re import IGNORECASE, compile
 from typing import Callable, List, Tuple, Union
+from urllib.parse import urlparse
 
 from aiohttp import ClientError
 from bencoding import bencode
@@ -12,6 +13,7 @@ from bs4 import BeautifulSoup, Tag
 from requests import RequestException
 
 from backend.base.custom_exceptions import (DownloadLinkBroken,
+                                            DownloadLinkChallenged,
                                             DownloadServiceRateLimitReached,
                                             EnqueuingDownloadFailure,
                                             IssueNotFound)
@@ -34,6 +36,7 @@ from backend.implementations.blocklist import (add_to_blocklist,
 from backend.implementations.download_client_manager import DownloadClients
 from backend.implementations.download_prepper_manager import DownloadPreppers
 from backend.implementations.external_client_manager import ExternalClients
+from backend.implementations.flaresolverr import FlareSolverr
 from backend.implementations.indexer_client_manager import IndexerClients
 from backend.implementations.matching import download_group_filter
 from backend.implementations.volumes import Volume
@@ -320,6 +323,25 @@ def _sort_link_paths(p: List[DownloadGroup]) -> Tuple[float, int]:
     return (1 / issues_covered, len(p))
 
 
+def _rate_limited_service(
+    download_service: GCDownloadService,
+    url: str
+) -> DownloadService:
+    """The service that rate limited a request for a link of a GC article.
+    GetComics' own /dls/ redirect sits in front of every service's link, so a
+    429 from getcomics.org is GetComics rate limiting us, whatever the link is
+    for.
+    """
+    host = urlparse(url).hostname or ""
+    if host == "getcomics.org" or host.endswith(".getcomics.org"):
+        return DownloadService.GETCOMICS
+
+    try:
+        return DownloadService(download_service.value)
+    except ValueError:
+        return DownloadService.GETCOMICS
+
+
 async def _purify_link(
     download_service: GCDownloadService,
     link: str
@@ -334,6 +356,8 @@ async def _purify_link(
     Raises:
         DownloadLinkBroken: Link is invalid, not supported or broken.
         DownloadServiceRateLimitReached: We're rate limited by the service.
+        DownloadLinkChallenged: Link is behind a CloudFlare challenge that
+            couldn't be cleared.
         ClientError: Failed to fetch link.
 
     Returns:
@@ -351,8 +375,14 @@ async def _purify_link(
     async with AsyncSession() as session:
         r = await session.get(link)
 
-    if r.status == 429 and download_service == GCDownloadService.GETCOMICS:
-        raise DownloadServiceRateLimitReached(DownloadService.GETCOMICS)
+    if r.status == 429:
+        # Rate limited, which says nothing about whether the link works
+        raise DownloadServiceRateLimitReached(
+            _rate_limited_service(download_service, str(r.real_url))
+        )
+
+    if r.status == 403 and FlareSolverr.is_challenge(r.headers):
+        raise DownloadLinkChallenged(link)
 
     if not r.ok:
         raise DownloadLinkBroken(link)
@@ -609,7 +639,8 @@ class GetComicsPrepper(DownloadPrepper):
         start_index: int
     ) -> Tuple[
         Union[Tuple[GCDownloadService, str, DownloadClientIdentifier], None],
-        int
+        int,
+        bool
     ]:
         """Find the next usable link in a download group.
 
@@ -619,10 +650,13 @@ class GetComicsPrepper(DownloadPrepper):
             start_index (int): The first link to try.
 
         Returns:
-            Tuple[Union[Tuple[GCDownloadService, str, DownloadClientIdentifier], None], int]:
+            Tuple[Union[Tuple[GCDownloadService, str, DownloadClientIdentifier], None], int, bool]:
                 The service, purified link, client identifier, and next link
-                index, or `None` and the index after the last link.
+                index, or `None` and the index after the last link. Lastly,
+                whether a link was skipped because it was only temporarily
+                unavailable (rate limited, challenged, or unreachable).
         """
+        unavailable = False
         for index in range(start_index, len(links)):
             service, link = links[index]
             try:
@@ -642,17 +676,20 @@ class GetComicsPrepper(DownloadPrepper):
                 )
                 continue
 
-            except ClientError:
-                # Link blocked by CF and FS not setup
+            except (
+                ClientError,
+                DownloadLinkChallenged,
+                DownloadServiceRateLimitReached
+            ):
+                # Link couldn't be checked right now (unreachable, challenge
+                # that couldn't be cleared, or rate limited), so try the next
+                # one, but it isn't evidence that the link is broken.
+                unavailable = True
                 continue
 
-            except DownloadServiceRateLimitReached:
-                # Link is rate limited so just go to the next one
-                continue
+            return (service, pure_link, identifier), index + 1, unavailable
 
-            return (service, pure_link, identifier), index + 1
-
-        return None, len(links)
+        return None, len(links), unavailable
 
     async def __purify_download_groups(
         self,
@@ -661,7 +698,8 @@ class GetComicsPrepper(DownloadPrepper):
         ]
     ) -> List[Tuple[
         Union[Tuple[GCDownloadService, str, DownloadClientIdentifier], None],
-        int
+        int,
+        bool
     ]]:
         return list(await gather(*(
             self.__purify_download_group(group, links, start_index)
@@ -716,6 +754,11 @@ class GetComicsPrepper(DownloadPrepper):
             # Link works but the download limit for the service is reached.
             return None, True, True
 
+        except DownloadLinkChallenged:
+            # Link couldn't be checked because of a challenge; try another
+            # link, and don't count this one as broken.
+            return None, True, True
+
         return dl_instance, False, False
 
     def __test_paths(
@@ -735,7 +778,7 @@ class GetComicsPrepper(DownloadPrepper):
         Returns:
             List[Download]: A list of downloads.
         """
-        last_limit_reached = False
+        any_limit_reached = False
         for path in link_paths:
             pending = [
                 (
@@ -756,9 +799,10 @@ class GetComicsPrepper(DownloadPrepper):
                 candidates = run(self.__purify_download_groups(pending))
 
                 next_pending = []
-                for (group, links, _), (candidate, next_index) in iter_commit(
-                    zip(pending, candidates)
-                ):
+                for (group, links, _), (
+                    candidate, next_index, unavailable
+                ) in iter_commit(zip(pending, candidates)):
+                    limit_reached = limit_reached or unavailable
                     if candidate is None:
                         continue
 
@@ -779,10 +823,12 @@ class GetComicsPrepper(DownloadPrepper):
                 LOGGER.debug(f'Chosen links: {downloads}')
                 return downloads
 
-            last_limit_reached = limit_reached
+            any_limit_reached = any_limit_reached or limit_reached
 
-        # Nothing worked
-        if last_limit_reached:
+        # Nothing worked. If any link was only temporarily unavailable, the
+        # article isn't proven to have no working links, so don't let it be
+        # blocklisted.
+        if any_limit_reached:
             raise EnqueuingDownloadFailure(
                 EnqueuingDownloadFailureReason.ONLY_RATE_LIMITED_LINKS
             )
