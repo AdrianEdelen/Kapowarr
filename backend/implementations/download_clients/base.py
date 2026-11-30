@@ -11,6 +11,7 @@ from urllib.parse import unquote_plus
 from requests import RequestException, Response
 
 from backend.base.custom_exceptions import (DownloadLinkBroken,
+                                            DownloadLinkChallenged,
                                             DownloadServiceRateLimitReached,
                                             IssueNotFound)
 from backend.base.definitions import (Constants, Download,
@@ -218,6 +219,16 @@ class BaseDirectDownload(Download):
                 raise DownloadServiceRateLimitReached(
                     DownloadService.PIXELDRAIN
                 )
+
+            if (
+                e.response is not None
+                and e.response.status_code == 403
+                and e.response.headers.get(Constants.CF_CHALLENGE_HEADER[0])
+                == Constants.CF_CHALLENGE_HEADER[1]
+            ):
+                # A challenge that couldn't be cleared; the link itself
+                # may be fine.
+                raise DownloadLinkChallenged(download_link)
 
             raise DownloadLinkBroken(download_link)
 
