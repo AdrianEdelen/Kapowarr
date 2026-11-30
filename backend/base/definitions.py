@@ -124,11 +124,17 @@ class Constants:
     FS_API_BASE = "/v1"
     "The base endpoint of the FlareSolverr API"
 
-    FS_RESOLVE_TIMEOUT = 300 # seconds
-    "Timeout for FlareSolverr to solve the challenge"
+    FS_RESOLVE_TIMEOUT = 60 # seconds
+    """
+    Timeout for FlareSolverr to solve the challenge. A solvable challenge
+    clears within seconds; waiting longer only stalls the queue.
+    """
 
-    MAX_CONCURRENT_FS_SESSIONS = 2
-    "The maximum amount of FlareSolverr browser sessions that can concurrently run"
+    FS_FAILURE_BACKOFF = 900 # seconds
+    "How long to not ask FlareSolverr again for a site it failed to clear"
+
+    FS_SESSION_COOKIE_LIFETIME = 1800 # seconds
+    "How long to keep a clearance cookie that has no expiry"
 
     CF_CHALLENGE_HEADER = ("cf-mitigated", "challenge")
     """
