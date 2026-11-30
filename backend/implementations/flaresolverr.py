@@ -1,13 +1,34 @@
 # -*- coding: utf-8 -*-
 
+"""
+Clearing CloudFlare challenges with FlareSolverr (or a compatible solver such
+as Byparr).
+
+A challenge is solved for a whole site, not for one URL: the solver is sent the
+site's front page, and the resulting `cf_clearance` cookie is cached for the
+cookie's domain together with the user agent of the browser that obtained it
+(CloudFlare only accepts the cookie together with that user agent). Sessions
+attach every cached clearance, scoped to its domain, so a request that
+redirects to another site (e.g. a GetComics download link redirecting to the
+file host) carries the right cookie. After a challenge is cleared the original
+request is simply made again.
+
+Sending the solver the URL itself does not work for file downloads: the browser
+downloads the file instead of rendering a page, and the solver waits for a page
+until it times out.
+"""
+
 from __future__ import annotations
 
-from asyncio import Semaphore
-from datetime import datetime, timezone
-from time import time
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Tuple, Union
+from asyncio import TimeoutError as AsyncTimeoutError
+from asyncio import sleep as async_sleep
+from threading import Lock
+from time import sleep, time
+from typing import Any, Dict, List, Mapping, Set, Tuple, Union
 from urllib.parse import urlparse
 
+import requests
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from requests import RequestException
 
 from backend.base.definitions import Constants, ProxyType, StatusType
@@ -16,85 +37,138 @@ from backend.base.logging import LOGGER
 from backend.internals.settings import Settings
 from backend.internals.status import StatusHandlers
 
-if TYPE_CHECKING:
-    from backend.base.helpers import AsyncSession
+
+def _domain_matches(host: str, domain: str) -> bool:
+    "Whether a cookie for `domain` is sent to `host`."
+    return host == domain or host.endswith("." + domain)
 
 
 class FSCache:
-    cookie_mapping: Dict[str, Tuple[str, float]] = {}
-    ua_mapping: Dict[str, str] = {}
+    """
+    The clearances obtained by the solver, shared by all sessions in all
+    threads. Only ever hold `lock` briefly and never across an `await`.
+    """
+    lock = Lock()
+
+    clearances: Dict[str, Tuple[str, float, float]] = {}
+    "Cookie domain -> (cf_clearance value, expires at, obtained at)"
+
+    user_agent: Union[str, None] = None
+    "User agent of the browser that obtained the clearances"
+
+    failures: Dict[str, float] = {}
+    "Host -> time of the last failed attempt to clear it"
+
+    solving: Set[str] = set()
+    "Hosts that are being cleared right now"
 
     @staticmethod
-    def _build_cookie(cookie: Dict[str, Any]) -> str:
-        result = f"{cookie['value']}; SameSite={cookie['sameSite']}; Partitioned"
-        if cookie["httpOnly"]:
-            result += "; HttpOnly"
-        if cookie["secure"]:
-            result += "; Secure"
-        if cookie["path"]:
-            result += f"; Path={cookie['path']}"
-        if cookie["domain"]:
-            result += f"; Domain={cookie['domain'].lstrip('.')}"
-        if cookie["expiry"]:
-            timestamp = datetime.fromtimestamp(
-                cookie["expiry"], tz=timezone.utc
-            )
-            result += f"; Expires={timestamp.strftime('%a, %d %b %Y %H:%M:%S GMT')}"
-        return result
+    def _cookie_expiry(cookie: Mapping[str, Any]) -> float:
+        """The expiry of a solver cookie. FlareSolverr names the field
+        `expiry` (Selenium), Byparr `expires` (Playwright); a session cookie
+        has none, or -1, and is kept for `FS_SESSION_COOKIE_LIFETIME`.
+        """
+        expiry = cookie.get("expiry", cookie.get("expires"))
+        try:
+            expiry = float(expiry) # type: ignore
+        except (TypeError, ValueError):
+            expiry = 0.0
+
+        if expiry <= 0:
+            expiry = time() + Constants.FS_SESSION_COOKIE_LIFETIME
+        return expiry
 
     @classmethod
-    def get_ua_cookies(cls, url: str) -> Tuple[str, str]:
-        """Get the user agent and cookies for a certain URL. The UA and cookies
-        can be cleared by CF, so use them to avoid challenges. In case the URL
-        is not CF protected, or hasn't explicitly been cleared yet, then the
-        default UA is returned and no cookie definitions.
+    def set_clearance(cls, solution: Mapping[str, Any]) -> bool:
+        """Cache the clearance from a solver solution.
 
         Args:
-            url (str): The URL to get the UA and cookie for.
+            solution (Mapping[str, Any]): The `solution` of a solver response.
 
         Returns:
-            Tuple[str, str]: First element is the UA, or default UA. Second
-                element is the clearance cookie value.
+            bool: Whether the solution contained a clearance.
         """
-        domain = urlparse(url).netloc
+        for cookie in solution.get("cookies") or []:
+            if cookie.get("name") != "cf_clearance" or not cookie.get("value"):
+                continue
 
-        ua = cls.ua_mapping.get(domain, Constants.DEFAULT_USERAGENT)
-        cookie = cls.cookie_mapping.get(domain, ('', 0.0))
+            domain = (
+                (cookie.get("domain") or "").lstrip(".")
+                or urlparse(solution.get("url", "")).hostname
+                or ""
+            )
+            if not domain:
+                continue
 
-        if cookie[0] and time() > cookie[1]:
-            # Expired
-            cls.ua_mapping.pop(domain, None)
-            cls.cookie_mapping.pop(domain, None)
-            ua = Constants.DEFAULT_USERAGENT
-            cookie = ('', 0.0)
+            with cls.lock:
+                cls.clearances[domain] = (
+                    cookie["value"],
+                    cls._cookie_expiry(cookie),
+                    time()
+                )
+                cls.user_agent = (
+                    solution.get("userAgent") or Constants.DEFAULT_USERAGENT
+                )
+            return True
 
-        return (ua, cookie[0])
+        return False
 
     @classmethod
-    def set_ua_cookies(cls, url: str, fs_response: Dict[str, Any]) -> None:
-        """Cache the user agent and cookies for CF clearance.
+    def get_clearances(cls) -> List[Tuple[str, str]]:
+        """The valid clearances.
 
-        Args:
-            url (str): The URL that the clearance is for.
-            fs_response (Dict[str, Any]): The response from FS.
+        Returns:
+            List[Tuple[str, str]]: The cookie domain and cf_clearance value of
+                each clearance that hasn't expired.
         """
-        domain = urlparse(url).netloc
-        for cookie in fs_response["cookies"]:
-            if cookie["name"] == "cf_clearance":
-                cls.ua_mapping[domain] = fs_response["userAgent"]
-                cls.cookie_mapping[domain] = (
-                    cls._build_cookie(cookie),
-                    cookie["expiry"]
-                )
-                break
+        now = time()
+        with cls.lock:
+            for domain in [
+                d for d, (_, expires, _) in cls.clearances.items()
+                if expires <= now
+            ]:
+                del cls.clearances[domain]
+            return [
+                (domain, value)
+                for domain, (value, _, _) in cls.clearances.items()
+            ]
 
+    @classmethod
+    def get_user_agent(cls) -> str:
+        """The user agent to send. Once a clearance exists, every request uses
+        the solver's user agent, because a clearance is only accepted together
+        with it, and a redirect can take a request to a cleared site.
+        """
+        if cls.get_clearances() and cls.user_agent:
+            return cls.user_agent
+        return Constants.DEFAULT_USERAGENT
+
+    @classmethod
+    def cleared_since(cls, host: str, since: float) -> bool:
+        "Whether a clearance covering `host` was obtained at or after `since`."
+        now = time()
+        with cls.lock:
+            return any(
+                _domain_matches(host, domain)
+                and obtained >= since
+                and expires > now
+                for domain, (_, expires, obtained) in cls.clearances.items()
+            )
+
+    @classmethod
+    def clear(cls) -> None:
+        "Forget all clearances and failures."
+        with cls.lock:
+            cls.clearances.clear()
+            cls.failures.clear()
+            cls.solving.clear()
+            cls.user_agent = None
         return
 
 
 class FlareSolverr:
     def __init__(self) -> None:
         settings = Settings().sv
-        self.session_semaphore: Union[Semaphore, None] = None
 
         self.base_url = settings.flaresolverr_base_url or None
 
@@ -113,32 +187,6 @@ class FlareSolverr:
                 self.proxy_data["proxy"]["password"] = settings.proxy_password
 
         return
-
-    @staticmethod
-    def __api_request(
-        base_url: str,
-        session: Session,
-        data: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        return session.post(
-            base_url + Constants.FS_API_BASE,
-            json=data,
-            headers={'Content-Type': 'application/json'},
-            timeout=Constants.REQUEST_TIMEOUT + Constants.FS_RESOLVE_TIMEOUT
-        ).json()
-
-    @staticmethod
-    async def __async_api_request(
-        base_url: str,
-        session: AsyncSession,
-        data: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        return await (await session.post(
-            base_url + Constants.FS_API_BASE,
-            json=data,
-            headers={'Content-Type': 'application/json'},
-            timeout=Constants.REQUEST_TIMEOUT + Constants.FS_RESOLVE_TIMEOUT
-        )).json()
 
     @staticmethod
     def test_flaresolverr(base_url: str) -> bool:
@@ -177,131 +225,222 @@ class FlareSolverr:
         """
         return self.base_url is not None
 
-    def get_ua_cookies(self, url: str) -> Tuple[str, str]:
-        """Get the user agent and cookies for a certain URL. The UA and cookies
-        can be cleared by CF, so use them to avoid challenges. In case the URL
-        is not CF protected, or hasn't explicitly been cleared yet, then the
-        default UA is returned and no cookie definitions.
+    @staticmethod
+    def is_challenge(headers: Mapping[str, str]) -> bool:
+        """Whether a response is a CloudFlare challenge.
 
         Args:
-            url (str): The URL to get the UA and cookie for.
+            headers (Mapping[str, str]): The response headers.
 
         Returns:
-            Tuple[str, str]: First element is the UA, or default UA. Second
-                element is the clearance cookie value.
+            bool: Whether the response is a challenge.
         """
-        return FSCache.get_ua_cookies(url)
-
-    def handle_cf_block(
-        self,
-        url: str,
-        headers: Mapping[str, str]
-    ) -> Union[None, Dict[str, Any]]:
-        """Let FS handle a URL to aquire cleared cookies and UA. These become
-        available using `get_ua_cookies()` after this method completes.
-
-        Args:
-            url (str): The URL to clear.
-            headers (Mapping[str, str]): The response headers from the
-                (possibly) blocked request.
-
-        Returns:
-            Union[None, Dict[str, Any]]: None if FlareSolverr wasn't needed or
-                couldn't solve the problem, or a dictionary with the FlareSolverr
-                response.
-        """
-        if (
+        return (
             headers.get(Constants.CF_CHALLENGE_HEADER[0])
-            != Constants.CF_CHALLENGE_HEADER[1]
-        ):
-            # Request not failed because of CF block
-            return
+            == Constants.CF_CHALLENGE_HEADER[1]
+        )
 
-        if not self.base_url:
-            LOGGER.warning(
-                "Request blocked by CloudFlare and FlareSolverr not setup"
-            )
-            StatusHandlers().report(StatusType.CF_CHALLENGE_WITH_NO_FS, '')
-            return
+    @staticmethod
+    def _site_of(url: str) -> Tuple[str, str]:
+        "The host of a URL, and the URL of the site's front page."
+        parsed = urlparse(url)
+        return parsed.hostname or "", f"{parsed.scheme}://{parsed.netloc}/"
 
-        with Session() as session:
-            result = self.__api_request(
-                self.base_url, session,
-                {
-                    'cmd': 'request.get',
-                    'url': url,
-                    'maxTimeout': Constants.FS_RESOLVE_TIMEOUT * 1000,
-                    **(self.proxy_data or {})
-                }
-            )["solution"]
+    def _request_data(self, site: str) -> Dict[str, Any]:
+        return {
+            'cmd': 'request.get',
+            'url': site,
+            'maxTimeout': Constants.FS_RESOLVE_TIMEOUT * 1000,
+            **(self.proxy_data or {})
+        }
 
-        if result["response"] is None:
-            # FlareSolverr responded, but content of
-            # returned webpage is empty.
-            return
-
-        FSCache.set_ua_cookies(url, result)
-
-        return result
-
-    async def handle_cf_block_async(
-        self,
-        session: AsyncSession,
-        url: str,
-        headers: Mapping[str, str]
-    ) -> Union[None, Dict[str, Any]]:
-        """Let FS handle a URL to aquire cleared cookies and UA. These become
-        available using `get_ua_cookies()` after this method completes.
-
-        Args:
-            session (AsyncSession): The session to make the request to FS with.
-            url (str): The URL to clear.
-            headers (Mapping[str, str]): The response headers from the
-                (possibly) blocked request.
+    def _check(self, host: str, since: float) -> str:
+        """What a caller that hit a challenge on `host` should do.
 
         Returns:
-            Union[None, Dict[str, Any]]: None if FlareSolverr wasn't needed or
-                couldn't solve the problem, or a dictionary with the FlareSolverr
-                response.
+            str: "retry" if `host` got cleared at or after `since`; "skip" if
+                clearing it failed recently; "wait" if another caller is
+                clearing it right now; "solve" if this caller has claimed it
+                and must ask the solver (and then call `_release`).
         """
-        if (
-            headers.get(Constants.CF_CHALLENGE_HEADER[0])
-            != Constants.CF_CHALLENGE_HEADER[1]
-        ):
-            # Request not failed because of CF block
-            return
+        if FSCache.cleared_since(host, since):
+            return "retry"
 
-        if not self.base_url:
+        with FSCache.lock:
+            failed_at = FSCache.failures.get(host, 0.0)
+            if time() - failed_at < Constants.FS_FAILURE_BACKOFF:
+                return "skip"
+
+            if host in FSCache.solving:
+                return "wait"
+
+            FSCache.solving.add(host)
+            return "solve"
+
+    @staticmethod
+    def _release(host: str, solved: bool) -> None:
+        with FSCache.lock:
+            FSCache.solving.discard(host)
+            if solved:
+                FSCache.failures.pop(host, None)
+            else:
+                FSCache.failures[host] = time()
+        return
+
+    @staticmethod
+    def _handle_response(
+        site: str,
+        status: int,
+        fs_response: Any
+    ) -> bool:
+        """Cache the clearance from a solver response, or log why there is
+        none.
+
+        Returns:
+            bool: Whether a clearance was obtained.
+        """
+        solution = (
+            fs_response.get("solution")
+            if isinstance(fs_response, dict)
+            else None
+        )
+        if not solution:
+            reason = (
+                isinstance(fs_response, dict)
+                and (fs_response.get("message") or fs_response.get("detail"))
+            ) or f"HTTP {status}"
+            LOGGER.warning(f"FlareSolverr failed to clear {site}: {reason}")
+            return False
+
+        if not FSCache.set_clearance(solution):
             LOGGER.warning(
-                "Request blocked by CloudFlare and FlareSolverr not setup"
+                f"FlareSolverr loaded {site} but got no CloudFlare clearance"
             )
-            StatusHandlers().report(StatusType.CF_CHALLENGE_WITH_NO_FS, '')
-            return
+            return False
 
-        # Technically this makes it a max amount of FS sessions per AsyncSession
-        # instance, but in most cases the application only has one AsyncSession
-        # running at any point in time.
-        if self.session_semaphore is None:
-            self.session_semaphore = Semaphore(
-                Constants.MAX_CONCURRENT_FS_SESSIONS
+        LOGGER.info(f"FlareSolverr cleared the CloudFlare challenge of {site}")
+        return True
+
+    def _not_setup(self) -> bool:
+        if self.base_url:
+            return False
+
+        LOGGER.warning(
+            "Request blocked by CloudFlare and FlareSolverr not setup"
+        )
+        StatusHandlers().report(StatusType.CF_CHALLENGE_WITH_NO_FS, '')
+        return True
+
+    def _solve_site(self, site: str) -> bool:
+        try:
+            response = requests.post(
+                self.base_url + Constants.FS_API_BASE, # type: ignore
+                json=self._request_data(site),
+                timeout=Constants.REQUEST_TIMEOUT + Constants.FS_RESOLVE_TIMEOUT
+            )
+            try:
+                fs_response = response.json()
+            except ValueError:
+                fs_response = None
+            return self._handle_response(
+                site, response.status_code, fs_response
             )
 
-        async with self.session_semaphore:
-            result = (await self.__async_api_request(
-                self.base_url, session,
-                {
-                    'cmd': 'request.get',
-                    'url': url,
-                    'maxTimeout': Constants.FS_RESOLVE_TIMEOUT * 1000,
-                    **(self.proxy_data or {})
-                }
-            ))["solution"]
+        except RequestException as e:
+            LOGGER.warning(f"FlareSolverr failed to clear {site}: {e!r}")
+            return False
 
-        if result["response"] is None:
-            # FlareSolverr responded, but content of
-            # returned webpage is empty.
-            return
+    async def _solve_site_async(self, site: str) -> bool:
+        try:
+            async with ClientSession(
+                timeout=ClientTimeout(
+                    total=Constants.REQUEST_TIMEOUT
+                    + Constants.FS_RESOLVE_TIMEOUT
+                ),
+                trust_env=True
+            ) as session:
+                async with session.post(
+                    self.base_url + Constants.FS_API_BASE, # type: ignore
+                    json=self._request_data(site)
+                ) as response:
+                    try:
+                        fs_response = await response.json(content_type=None)
+                    except ValueError:
+                        fs_response = None
+                    return self._handle_response(
+                        site, response.status, fs_response
+                    )
 
-        FSCache.set_ua_cookies(url, result)
+        except (ClientError, AsyncTimeoutError) as e:
+            LOGGER.warning(f"FlareSolverr failed to clear {site}: {e!r}")
+            return False
 
-        return result
+    def solve(self, url: str, since: float) -> bool:
+        """Clear the CloudFlare challenge of the site that `url` is on.
+
+        Args:
+            url (str): The URL that got challenged.
+            since (float): When the challenged request was started. A clearance
+                obtained after this (by another request) is used instead of
+                solving again.
+
+        Returns:
+            bool: Whether the site is cleared, so that retrying the request
+                makes sense.
+        """
+        if self._not_setup():
+            return False
+
+        host, site = self._site_of(url)
+        while True:
+            action = self._check(host, since)
+            if action == "retry":
+                return True
+            if action == "skip":
+                LOGGER.debug(f"Not clearing {site} again yet; it failed recently")
+                return False
+            if action == "solve":
+                break
+            sleep(1)
+
+        solved = False
+        try:
+            solved = self._solve_site(site)
+        finally:
+            self._release(host, solved)
+        return solved
+
+    async def solve_async(self, url: str, since: float) -> bool:
+        """Clear the CloudFlare challenge of the site that `url` is on.
+
+        Args:
+            url (str): The URL that got challenged.
+            since (float): When the challenged request was started. A clearance
+                obtained after this (by another request) is used instead of
+                solving again.
+
+        Returns:
+            bool: Whether the site is cleared, so that retrying the request
+                makes sense.
+        """
+        if self._not_setup():
+            return False
+
+        host, site = self._site_of(url)
+        while True:
+            action = self._check(host, since)
+            if action == "retry":
+                return True
+            if action == "skip":
+                LOGGER.debug(f"Not clearing {site} again yet; it failed recently")
+                return False
+            if action == "solve":
+                break
+            await async_sleep(1)
+
+        solved = False
+        try:
+            solved = await self._solve_site_async(site)
+        finally:
+            self._release(host, solved)
+        return solved
